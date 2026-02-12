@@ -1,0 +1,457 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Bream Manager</title>
+  <style>
+    @font-face {
+      font-family: "PixelOperatorLocal";
+      src: url("fonts/pixel-operator.woff2") format("woff2"),
+           url("fonts/pixel-operator.woff") format("woff"),
+           url("fonts/pixel-operator.ttf") format("truetype");
+      font-display: swap;
+    }
+
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: #0f1116;
+      font-family: "PixelOperatorLocal", monospace;
+      color: #fff;
+    }
+
+    body {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .wrap {
+      display: grid;
+      justify-items: center;
+      gap: 6px;
+    }
+
+    #game {
+      image-rendering: pixelated;
+      image-rendering: crisp-edges;
+      display: block;
+    }
+
+    .hint {
+      font-size: 18px;
+      opacity: 0.9;
+      text-align: center;
+      margin-top: 6px;
+      line-height: 1.35;
+      font-family: "PixelOperatorLocal", monospace;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <canvas id="game"></canvas>
+    <div class="hint">
+      Move between positions: A/D or Left/Right.<br>
+      Pick bream from basket: S or Down. Give bream: W or Up.
+    </div>
+  </div>
+
+  <script>
+    const CONFIG = {
+      game: {
+        width: 1280,
+        height: 540,
+        startHeight: 540,
+        floorOffset: 8
+      },
+      layout: {
+        positions: [
+          { id: 1, x: 180 },
+          { id: 2, x: 410 },
+          { id: 3, x: 640 },
+          { id: 4, x: 870 },
+          { id: 5, x: 1100 }
+        ],
+        desk: {
+          width: 176,
+          height: 36,
+          yOffset: 46,
+          color: "#1f2329"
+        },
+        basket: {
+          xOffset: -70,
+          width: 108,
+          height: 96
+        },
+        motivationBar: {
+          xOffset: 34,
+          yOffset: 156,
+          width: 56,
+          height: 6,
+          frameWidth: 58,
+          frameHeight: 8
+        }
+      },
+      manager: {
+        width: 160,
+        sideOffsetFactor: 0.53
+      },
+      ui: {
+        startPromptX: 60,
+        startPromptYFactor: 0.52,
+        winTitleYOffset: 50,
+        shadowOffset: 2,
+        scoreFont: 26,
+        scoreY: 40,
+        winTitleFont: 30,
+        promptFont: 60,
+        gameOverTitleFont: 30,
+        gameOverSubtitleFont: 18,
+        gameOverTitleYOffset: 36,
+        gameOverSubtitleYOffset: 2
+      }
+    };
+
+    const GAME_W = CONFIG.game.width;
+    const GAME_H = CONFIG.game.height;
+    const START_H = CONFIG.game.startHeight;
+    const FLOOR_Y = GAME_H - CONFIG.game.floorOffset;
+    const MANAGER_W = CONFIG.manager.width;
+    const positions = CONFIG.layout.positions;
+
+    const assetPaths = {
+      start: "sprites/start_screen.png",
+      prize: "sprites/prize.png",
+      bg: "sprites/background.png",
+      managerIdle: "sprites/manager_1.png",
+      managerHold: "sprites/manager_2.png",
+      worker1: "sprites/worker_1.png",
+      worker2: "sprites/worker_2.png",
+      worker3: "sprites/worker_3.png",
+      worker4: "sprites/worker_4.png",
+      bream: "sprites/bream.png"
+    };
+
+    const canvas = document.getElementById("game");
+    const ctx = canvas.getContext("2d", { alpha: false });
+    ctx.imageSmoothingEnabled = false;
+
+    const keysDown = new Set();
+    const keysPressed = new Set();
+
+    const keyAliases = {
+      a: "left",
+      arrowleft: "left",
+      d: "right",
+      arrowright: "right",
+      w: "up",
+      arrowup: "up",
+      s: "down",
+      arrowdown: "down",
+      " ": "space"
+    };
+
+    document.addEventListener("keydown", (e) => {
+      const key = e.key.toLowerCase();
+      const action = keyAliases[key];
+      if (!action) return;
+      if (!keysDown.has(action)) keysPressed.add(action);
+      keysDown.add(action);
+      if (["arrowleft", "arrowright", "arrowup", "arrowdown", " "].includes(key)) e.preventDefault();
+    });
+
+    document.addEventListener("keyup", (e) => {
+      const key = e.key.toLowerCase();
+      const action = keyAliases[key];
+      if (!action) return;
+      keysDown.delete(action);
+    });
+
+    function wasPressed(action) {
+      return keysPressed.has(action);
+    }
+
+    function endFrameInput() {
+      keysPressed.clear();
+    }
+
+    function rand(min, max) {
+      return min + Math.random() * (max - min);
+    }
+
+    function loadImage(src) {
+      return new Promise((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => resolve(img);
+        img.onerror = () => reject(new Error("Failed to load: " + src));
+        img.src = src;
+      });
+    }
+
+    const state = {
+      mode: "start",
+      score: 0,
+      gameTime: 0,
+      gameOver: false,
+      startCanvasW: GAME_W,
+      startCanvasH: START_H,
+      manager: {
+        posIndex: 2,
+        x: positions[2].x,
+        holding: false,
+        justDelivered: false
+      },
+      devs: []
+    };
+
+    const images = {};
+
+    function initDevs() {
+      state.devs = [
+        { id: 1, pos: 0, motivation: 1, decayBase: rand(0.030, 0.060), phase: rand(0, Math.PI * 2), sprite: "worker1" },
+        { id: 2, pos: 1, motivation: 1, decayBase: rand(0.028, 0.055), phase: rand(0, Math.PI * 2), sprite: "worker2" },
+        { id: 4, pos: 3, motivation: 1, decayBase: rand(0.032, 0.065), phase: rand(0, Math.PI * 2), sprite: "worker3" },
+        { id: 5, pos: 4, motivation: 1, decayBase: rand(0.026, 0.052), phase: rand(0, Math.PI * 2), sprite: "worker4" }
+      ];
+    }
+
+    function startNewRound() {
+      resizeCanvas(GAME_W, GAME_H);
+      state.mode = "game";
+      state.score = 0;
+      state.gameTime = 0;
+      state.gameOver = false;
+      state.manager.posIndex = 2;
+      state.manager.x = positions[2].x;
+      state.manager.holding = false;
+      state.manager.justDelivered = false;
+      initDevs();
+    }
+
+    function goToStartScreen() {
+      resizeCanvas(state.startCanvasW, state.startCanvasH);
+      state.mode = "start";
+    }
+
+    function goToWinScreen() {
+      resizeCanvas(state.startCanvasW, state.startCanvasH);
+      state.mode = "win";
+    }
+
+    function resizeCanvas(w, h) {
+      canvas.width = w;
+      canvas.height = h;
+      ctx.imageSmoothingEnabled = false;
+    }
+
+    function updateGame(dt) {
+      if (state.gameOver) {
+        if (wasPressed("space")) startNewRound();
+        return;
+      }
+
+      if (wasPressed("left") && state.manager.posIndex > 0) state.manager.posIndex -= 1;
+      if (wasPressed("right") && state.manager.posIndex < positions.length - 1) state.manager.posIndex += 1;
+
+      state.manager.x = positions[state.manager.posIndex].x;
+
+      if (state.manager.posIndex === 2 && !state.manager.holding) {
+        state.manager.justDelivered = false;
+      }
+
+      if (wasPressed("down") && state.manager.posIndex === 2 && !state.manager.holding && !state.manager.justDelivered) {
+        state.manager.holding = true;
+      }
+
+      if (wasPressed("up") && state.manager.holding) {
+        const dev = state.devs.find((d) => d.pos === state.manager.posIndex);
+        if (dev) {
+          state.manager.holding = false;
+          state.manager.justDelivered = true;
+          dev.motivation = 1;
+          state.score += 1;
+          if (state.score >= 50) {
+            goToWinScreen();
+            return;
+          }
+        }
+      }
+
+      state.gameTime += dt;
+      for (const dev of state.devs) {
+        const wave = 0.7 + 0.6 * Math.sin(state.gameTime * 1.4 + dev.phase);
+        const ramp = 1 + state.gameTime * 0.05;
+        const decay = dev.decayBase * wave * ramp;
+        dev.motivation -= decay * dt;
+        if (dev.motivation <= 0) {
+          dev.motivation = 0;
+          state.gameOver = true;
+        }
+      }
+    }
+
+    function drawStartOrWin(mode, t) {
+      const img = mode === "start" ? images.start : images.prize;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+      const pulse = (Math.floor(t / 1) % 2 === 0) ? 1 : 0.25;
+
+      if (mode === "win") {
+        ctx.save();
+        ctx.font = `${CONFIG.ui.winTitleFont}px "PixelOperatorLocal", monospace`;
+        ctx.fillStyle = "#000";
+        ctx.fillText(
+          "Productivity Restored!",
+          CONFIG.ui.startPromptX + CONFIG.ui.shadowOffset,
+          Math.round(canvas.height * 0.5) - CONFIG.ui.winTitleYOffset + CONFIG.ui.shadowOffset
+        );
+        ctx.fillStyle = "#fff";
+        ctx.fillText(
+          "Productivity Restored!",
+          CONFIG.ui.startPromptX,
+          Math.round(canvas.height * 0.5) - CONFIG.ui.winTitleYOffset
+        );
+        ctx.restore();
+      }
+
+      ctx.save();
+      ctx.globalAlpha = pulse;
+      ctx.font = `${CONFIG.ui.promptFont}px "PixelOperatorLocal", monospace`;
+      ctx.fillStyle = "#000";
+      ctx.fillText(
+        "Press Space",
+        CONFIG.ui.startPromptX + CONFIG.ui.shadowOffset,
+        Math.round(canvas.height * CONFIG.ui.startPromptYFactor) + CONFIG.ui.shadowOffset
+      );
+      ctx.fillStyle = "#fff";
+      ctx.fillText("Press Space", CONFIG.ui.startPromptX, Math.round(canvas.height * CONFIG.ui.startPromptYFactor));
+      ctx.restore();
+    }
+
+    function drawGame() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(images.bg, 0, 0, GAME_W, GAME_H);
+
+      const deskWidth = CONFIG.layout.desk.width;
+      const deskHeight = CONFIG.layout.desk.height;
+      const deskYOffset = CONFIG.layout.desk.yOffset;
+      const basketX = positions[2].x + CONFIG.layout.basket.xOffset;
+
+      for (const dev of state.devs) {
+        const pos = positions[dev.pos];
+
+        ctx.fillStyle = CONFIG.layout.desk.color;
+        ctx.fillRect(Math.round(pos.x - deskWidth / 2), FLOOR_Y - deskYOffset - deskHeight, deskWidth, deskHeight);
+
+        const sprite = images[dev.sprite];
+        const sx = Math.round(pos.x - sprite.width / 2);
+        const sy = FLOOR_Y - sprite.height;
+        ctx.drawImage(sprite, sx, sy, sprite.width, sprite.height);
+      }
+
+      const managerImg = state.manager.holding ? images.managerHold : images.managerIdle;
+      const managerOffsetX = state.manager.posIndex !== 2 ? Math.round(MANAGER_W * CONFIG.manager.sideOffsetFactor) : 0;
+      const managerDrawX = Math.round(state.manager.x + managerOffsetX - managerImg.width / 2);
+      const managerDrawY = FLOOR_Y - managerImg.height;
+      ctx.drawImage(managerImg, managerDrawX, managerDrawY, managerImg.width, managerImg.height);
+
+      ctx.drawImage(
+        images.bream,
+        Math.round(basketX - CONFIG.layout.basket.width / 2),
+        FLOOR_Y - CONFIG.layout.basket.height,
+        CONFIG.layout.basket.width,
+        CONFIG.layout.basket.height
+      );
+
+      for (const dev of state.devs) {
+        const pos = positions[dev.pos];
+        const level = Math.max(0, Math.min(1, dev.motivation));
+        let color = "#55d66a";
+        if (level < 0.6) color = "#e6d45f";
+        if (level < 0.3) color = "#e35b5b";
+
+        const bx = Math.round(pos.x - CONFIG.layout.motivationBar.xOffset);
+        const by = Math.round(FLOOR_Y - CONFIG.layout.motivationBar.yOffset);
+        ctx.fillStyle = "#111";
+        ctx.fillRect(bx - 1, by - 1, CONFIG.layout.motivationBar.frameWidth, CONFIG.layout.motivationBar.frameHeight);
+        ctx.fillStyle = color;
+        ctx.fillRect(bx, by, Math.round(CONFIG.layout.motivationBar.width * level), CONFIG.layout.motivationBar.height);
+      }
+
+      ctx.font = `${CONFIG.ui.scoreFont}px "PixelOperatorLocal", monospace`;
+      ctx.fillStyle = "#fff";
+      ctx.textAlign = "center";
+      ctx.fillText("SCORE: " + state.score, GAME_W / 2, CONFIG.ui.scoreY);
+      ctx.textAlign = "left";
+
+      if (state.gameOver) {
+        ctx.fillStyle = "rgba(0, 0, 0, 0.7)";
+        ctx.fillRect(0, 0, GAME_W, GAME_H);
+
+        ctx.textAlign = "center";
+        ctx.fillStyle = "#fff";
+        ctx.font = `${CONFIG.ui.gameOverTitleFont}px "PixelOperatorLocal", monospace`;
+        ctx.fillText("MOTIVATION DROPPED", GAME_W / 2, GAME_H / 2 - CONFIG.ui.gameOverTitleYOffset);
+        ctx.font = `${CONFIG.ui.gameOverSubtitleFont}px "PixelOperatorLocal", monospace`;
+        ctx.fillText("Press Space to restart", GAME_W / 2, GAME_H / 2 - CONFIG.ui.gameOverSubtitleYOffset);
+        ctx.textAlign = "left";
+      }
+    }
+
+    let lastTime = 0;
+    function frame(ts) {
+      const t = ts / 1000;
+      const dt = lastTime ? Math.min(0.033, (ts - lastTime) / 1000) : 0;
+      lastTime = ts;
+
+      if (state.mode === "start") {
+        if (wasPressed("space")) startNewRound();
+        drawStartOrWin("start", t);
+      } else if (state.mode === "win") {
+        if (wasPressed("space")) startNewRound();
+        drawStartOrWin("win", t);
+      } else {
+        updateGame(dt);
+        drawGame();
+      }
+
+      endFrameInput();
+      requestAnimationFrame(frame);
+    }
+
+    async function boot() {
+      try {
+        if (document.fonts && document.fonts.load) {
+          await document.fonts.load('16px "PixelOperatorLocal"');
+        }
+
+        const entries = await Promise.all(
+          Object.entries(assetPaths).map(async ([key, src]) => [key, await loadImage(src)])
+        );
+        for (const [key, img] of entries) images[key] = img;
+
+        state.startCanvasW = Math.round(images.start.width * (START_H / images.start.height));
+        state.startCanvasH = START_H;
+
+        goToStartScreen();
+        initDevs();
+        requestAnimationFrame(frame);
+      } catch (err) {
+        canvas.width = 900;
+        canvas.height = 140;
+        ctx.fillStyle = "#111";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = "#fff";
+        ctx.font = "20px monospace";
+        ctx.fillText("Asset load failed. Check local file paths.", 20, 70);
+        console.error(err);
+      }
+    }
+
+    boot();
+  </script>
+</body>
+</html>
